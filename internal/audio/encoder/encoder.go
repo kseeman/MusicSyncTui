@@ -156,7 +156,18 @@ type Encoder struct {
 	stdout   io.ReadCloser
 	fifoW    *os.File // Go's O_RDWR handle to the FIFO (writer side)
 	lastPCM  time.Time
+	writing  int // >0 while a real PCM write is in flight (incl. -re-blocked)
+	injected int // count of silence chunks injected (test observability)
 	closeErr error
+
+	// writeMu serializes the actual FIFO write syscall across the real PCM
+	// path and the silence injector so a long, -re-backpressured real write
+	// and a silence chunk can never interleave into a torn (>PIPE_BUF) write
+	// that corrupts the s16le stream. It is intentionally separate from mu:
+	// Close() only takes mu (never writeMu) and unblocks a stuck write by
+	// killing ffmpeg / closing fifoW, so holding writeMu cannot deadlock
+	// teardown.
+	writeMu sync.Mutex
 
 	stopSilence chan struct{}
 	wg          sync.WaitGroup
@@ -316,9 +327,26 @@ func (e *Encoder) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	w := e.fifoW
-	e.lastPCM = e.now()
+	// Mark a real write in flight: while writing>0 the FIFO is being fed
+	// (possibly just -re-backpressured, i.e. full), so the silence injector
+	// must NOT treat it as a stall — injecting then would splice silence into
+	// continuous audio (the post-pacing-fix choppiness).
+	e.writing++
 	e.mu.Unlock()
-	return w.Write(p)
+
+	e.writeMu.Lock()
+	n, err := w.Write(p)
+	e.writeMu.Unlock()
+
+	e.mu.Lock()
+	e.writing--
+	if err == nil {
+		// Activity is marked AFTER the bytes actually land, so the injector's
+		// idle clock reflects real delivery, not write-submission time.
+		e.lastPCM = e.now()
+	}
+	e.mu.Unlock()
+	return n, err
 }
 
 // WriteFrom copies PCM from src into the FIFO until src is exhausted or ctx is
@@ -378,6 +406,13 @@ func (e *Encoder) silenceLoop() {
 				e.mu.Unlock()
 				return
 			}
+			// A real write in flight (incl. -re-backpressured: FIFO full of
+			// real PCM) is NOT a stall — never inject then, or silence gets
+			// spliced into continuous audio.
+			if e.writing > 0 {
+				e.mu.Unlock()
+				continue
+			}
 			idle := e.now().Sub(e.lastPCM)
 			w := e.fifoW
 			needSilence := idle >= e.thresh
@@ -385,11 +420,16 @@ func (e *Encoder) silenceLoop() {
 				// Advance lastPCM by the injected duration so the next tick
 				// only injects what is still missing (paced, not bursty).
 				e.lastPCM = e.lastPCM.Add(tick)
+				e.injected++
 			}
 			e.mu.Unlock()
 
 			if needSilence && w != nil {
-				if _, err := w.Write(silence); err != nil {
+				// Serialize against real writes so the two never tear.
+				e.writeMu.Lock()
+				_, werr := w.Write(silence)
+				e.writeMu.Unlock()
+				if werr != nil {
 					return // FIFO gone; supervise() handles the exit
 				}
 			}
