@@ -1,0 +1,99 @@
+# MusicSyncTui — self-hosting compose.
+#
+#   musicsyncd : the single Go binary — SSH TUI control plane + HTTP MP3 audio
+#                fan-out. The image bundles mpv + ffmpeg so the real Phase-1
+#                audio path works inside the container.
+#   navidrome  : the Subsonic music source (your OWNED library; zero legal
+#                risk). Shares a read-only music volume.
+#
+# Quick start (from the repo root):
+#   1. Put music under ./music  (or edit the bind mount below).
+#   2. docker compose -f deploy/docker-compose.yml up -d --build
+#   3. Open Navidrome at http://localhost:4533, create the admin user, let it
+#      scan, then set MUSICSYNC_NAVIDROME_* below to those credentials and
+#      `docker compose ... up -d` again.
+#   4. ssh -p 23234 localhost   (any key / nickname; no account needed)
+#
+# Low-op-cost / self-host ethos: in-memory rooms, no external DB for
+# MusicSyncTui, restart-on-failure, named volumes for the only durable state
+# (the SSH host key + Navidrome's own DB/cache).
+
+services:
+  musicsyncd:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: musicsyncd:latest
+    restart: unless-stopped
+    depends_on:
+      - navidrome
+    ports:
+      - "23234:23234"   # SSH control/social TUI
+      - "8000:8000"     # HTTP MP3 audio fan-out (listeners point mpv here)
+    environment:
+      # --- Public addressing ----------------------------------------------
+      # MUST be the hostname listeners can reach (it is baked into the stream
+      # URL shown in the TUI / used by the `musicsync` wrapper). Use your LAN
+      # IP or DNS name for multi-machine listening; "localhost" only works
+      # when everyone listens from the Docker host itself.
+      MUSICSYNC_PUBLIC_HOST: "localhost"
+      MUSICSYNC_SSH_ADDR: ":23234"
+      MUSICSYNC_HTTP_ADDR: ":8000"
+      MUSICSYNC_SSH_HOST_KEY: "/data/ssh/musicsync_ed25519"
+
+      # --- Subsonic / Navidrome source ------------------------------------
+      # Credentials come from deploy/.env (copy deploy/.env.example → .env and
+      # fill in AFTER you create the Navidrome admin user — see self-hosting.md
+      # step 3/4). Compose auto-loads .env from this directory; the secret thus
+      # never lives in this tracked file. Left unset, musicsyncd still boots —
+      # library search is just disabled; the social loop still works.
+      MUSICSYNC_NAVIDROME_URL: "http://navidrome:4533"
+      MUSICSYNC_NAVIDROME_USER: "${MUSICSYNC_NAVIDROME_USER:-}"
+      MUSICSYNC_NAVIDROME_PASS: "${MUSICSYNC_NAVIDROME_PASS:-}"
+
+      # --- Logging --------------------------------------------------------
+      MUSICSYNC_LOG_LEVEL: "info"     # debug|info|warn|error
+      MUSICSYNC_LOG_FORMAT: "json"    # json|text
+
+      # --- Resource caps (0 = unlimited) ----------------------------------
+      # One mpv+ffmpeg per ACTIVE room is the real CPU cost; each listener is
+      # ~192 kbps egress. Tune for your box/uplink.
+      MUSICSYNC_MAX_ROOMS: "50"
+      MUSICSYNC_MAX_LISTENERS_PER_ROOM: "100"
+      MUSICSYNC_MAX_SSH_SESSIONS: "200"
+
+      # --- Rate limits (0 = disabled) -------------------------------------
+      MUSICSYNC_SSH_CONN_BURST: "5"          # per client IP
+      MUSICSYNC_SSH_CONN_PER_MIN: "30"       # per client IP, sustained
+      MUSICSYNC_ROOM_CREATE_BURST: "10"      # server-wide
+      MUSICSYNC_ROOM_CREATE_PER_MIN: "20"    # server-wide, sustained
+    volumes:
+      # Persist the SSH host key so clients' known_hosts stays stable across
+      # restarts/rebuilds.
+      - musicsync_hostkey:/data
+      # Per-room FIFOs + mpv IPC sockets. tmpfs: ephemeral by design, never
+      # written to the image layer, cleared on restart.
+    tmpfs:
+      - /run/musicsync
+
+  navidrome:
+    image: deluan/navidrome:latest
+    restart: unless-stopped
+    ports:
+      - "4533:4533"     # Navidrome web UI (first-run admin setup + browsing)
+    environment:
+      ND_LOGLEVEL: "info"
+      ND_SCANSCHEDULE: "1h"
+      ND_SESSIONTIMEOUT: "24h"
+    volumes:
+      # Your OWNED music library, read-only to Navidrome. Paths are relative
+      # to THIS compose file (deploy/), so ../music is a ./music directory at
+      # the repo root. Replace with an absolute path to your collection if it
+      # lives elsewhere, e.g. /srv/media/music:/music:ro
+      - ../music:/music:ro
+      # Navidrome's own database/cache (the only durable Navidrome state).
+      - navidrome_data:/data
+
+volumes:
+  musicsync_hostkey:
+  navidrome_data:

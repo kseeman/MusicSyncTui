@@ -1,0 +1,32 @@
+# Keep the build context tiny and the build reproducible: ship only what the
+# Go build needs (sources + go.mod/go.sum, copied explicitly in the Dockerfile).
+
+# VCS / tooling
+.git
+.gitignore
+.github
+
+# Docs & deploy (not needed inside the image; Dockerfile is read by the daemon
+# from the context root regardless of this ignore).
+docs
+deploy
+*.md
+LICENSE
+
+# Local dev artifacts
+.ssh
+*.log
+*.test
+*.out
+coverage*
+dist
+bin
+
+# Editor / OS cruft
+.idea
+.vscode
+.DS_Store
+
+# A local ./music collection must never end up in the image (it is bind/volume
+# mounted into Navidrome at runtime, not built in).
+music
