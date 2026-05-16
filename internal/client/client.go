@@ -29,6 +29,11 @@ type Options struct {
 	Runner Runner
 	// Launcher launches local mpv (default real mpv; tests inject a fake).
 	Launcher MPVLauncher
+	// FFplayLauncher launches local ffplay, the fallback local-audio engine
+	// auto-selected when mpv is absent (default real ffplay; tests inject a
+	// fake). ffplay ships with ffmpeg, so it is present on many hosts that
+	// lack mpv.
+	FFplayLauncher ffplayLauncher
 	// RuntimeDir holds the local mpv IPC socket (default os.MkdirTemp).
 	RuntimeDir string
 
@@ -76,6 +81,10 @@ func Run(ctx context.Context, opts Options) error {
 	if launcher == nil {
 		launcher = realMPVLauncher{}
 	}
+	ffLauncher := opts.FFplayLauncher
+	if ffLauncher == nil {
+		ffLauncher = realFFplayLauncher{}
+	}
 
 	sshArgs, err := opts.SSH.Args()
 	if err != nil {
@@ -113,7 +122,58 @@ func Run(ctx context.Context, opts Options) error {
 	}
 	defer cleanup()
 
+	// wireAudio attaches lp to the mount poller: it spawns the poller +
+	// retarget loop (joined by wg via cleanup) so the local player follows the
+	// room's mount URL. engine names the player for diagnostics. Shared by the
+	// mpv and ffplay paths so both are fed from the SAME MountPoller.
+	wireAudio := func(lp audioClient, engine string) {
+		player = lp
+		updates := make(chan MountUpdate, 1)
+		perrs := make(chan error, 1)
+		poller := &MountPoller{
+			BaseURL:  opts.AudioBaseURL,
+			RoomCode: opts.RoomCode,
+			Interval: opts.PollInterval,
+		}
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_ = poller.Run(childCtx, updates, perrs)
+		}()
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-childCtx.Done():
+					return
+				case u := <-updates:
+					rctx, rcancel := context.WithTimeout(childCtx, 5*time.Second)
+					if rerr := player.Retarget(rctx, u.URL); rerr != nil {
+						fmt.Fprintf(errOut, "musicsync: retarget local %s: %v\n", engine, rerr)
+					}
+					rcancel()
+				case e := <-perrs:
+					// Advisory: poller keeps retrying on its own.
+					fmt.Fprintf(errOut, "musicsync: mount discovery: %v\n", e)
+				}
+			}
+		}()
+		// Single, engine-tagged "armed" line, intentionally identical in shape
+		// for every engine (mpv and ffplay) so the message is self-describing
+		// and the per-engine output is deterministic: exactly ONE armed line on
+		// stdout naming the engine. The ONLY extra advisory is the distinct
+		// "mpv not found; using ffplay" note on stderr emitted by the ffplay
+		// fallback branch before this; the both-absent path emits no armed line
+		// at all (graceful guidance instead). No duplicate/empty lines.
+		fmt.Fprintf(out, "musicsync: local audio armed (%s); following room %q at %s\n",
+			engine, opts.RoomCode, opts.AudioBaseURL)
+	}
+
 	// --- Optional local audio ------------------------------------------
+	// Auto-select the local-audio engine: mpv (richer: IPC retarget, gapless)
+	// when present; else ffplay (ships with ffmpeg) when present; else degrade
+	// to the graceful "play it yourself" guidance. Selection is deterministic
+	// and testable via the injected launchers + audioClientFactory seam.
 	autoAudio := opts.AudioBaseURL != "" && opts.RoomCode != ""
 	switch {
 	case !autoAudio:
@@ -121,11 +181,8 @@ func Run(ctx context.Context, opts Options) error {
 			fmt.Fprintln(out, "musicsync: local auto-audio disabled (need both server audio URL and --room);")
 			fmt.Fprintln(out, "           the SSH TUI still works and shows the stream URL + QR to play manually.")
 		}
-	case !launcher.Available():
-		// mpv ABSENT: actionable message, keep going WITHOUT local audio.
-		fmt.Fprintln(errOut, "musicsync: local audio unavailable: install mpv to auto-play the room here.")
-		fmt.Fprintln(errOut, "           The SSH TUI still works and shows the stream URL/QR to play in any player.")
-	default:
+	case launcher.Available():
+		// Preferred path: local mpv (IPC retarget, gapless). Unchanged.
 		runtimeDir := opts.RuntimeDir
 		if runtimeDir == "" {
 			d, mkErr := os.MkdirTemp("", "musicsync-client-")
@@ -153,41 +210,39 @@ func Run(ctx context.Context, opts Options) error {
 					fmt.Fprintf(errOut, "musicsync: local audio failed to start (%v); SSH TUI continues without it.\n", lerr)
 				}
 			} else {
-				player = lp
-				updates := make(chan MountUpdate, 1)
-				perrs := make(chan error, 1)
-				poller := &MountPoller{
-					BaseURL:  opts.AudioBaseURL,
-					RoomCode: opts.RoomCode,
-					Interval: opts.PollInterval,
-				}
-				wg.Add(2)
-				go func() {
-					defer wg.Done()
-					_ = poller.Run(childCtx, updates, perrs)
-				}()
-				go func() {
-					defer wg.Done()
-					for {
-						select {
-						case <-childCtx.Done():
-							return
-						case u := <-updates:
-							rctx, rcancel := context.WithTimeout(childCtx, 5*time.Second)
-							if rerr := player.Retarget(rctx, u.URL); rerr != nil {
-								fmt.Fprintf(errOut, "musicsync: retarget local mpv: %v\n", rerr)
-							}
-							rcancel()
-						case e := <-perrs:
-							// Advisory: poller keeps retrying on its own.
-							fmt.Fprintf(errOut, "musicsync: mount discovery: %v\n", e)
-						}
-					}
-				}()
-				fmt.Fprintf(out, "musicsync: local audio armed; following room %q at %s\n",
-					opts.RoomCode, opts.AudioBaseURL)
+				wireAudio(lp, "mpv")
 			}
 		}
+	case ffLauncher.Available():
+		// Fallback path: ffplay (ships with ffmpeg). No IPC socket, so the
+		// player respawns on a room switch; one continuous stream per room.
+		fmt.Fprintln(errOut, "musicsync: mpv not found; using ffplay for local audio")
+		// Reuse the audioClientFactory seam so tests inject a recorder; the
+		// default builds an ffplay-backed audioClient. The mpv-shaped factory
+		// args (MPVLauncher, runtimeDir) are unused by ffplay, so we pass an
+		// explicit nil MPVLauncher (not the live mpv launcher) and an empty
+		// runtimeDir to make the no-mpv contract unambiguous at the call site.
+		factory := opts.audioClientFactory
+		if factory == nil {
+			factory = func(ctx context.Context, _ MPVLauncher, _ string) (audioClient, error) {
+				return newFFplayPlayer(ctx, ffLauncher)
+			}
+		}
+		lp, lerr := factory(childCtx, nil, "")
+		if lerr != nil {
+			if errors.Is(lerr, ErrFFplayNotFound) {
+				fmt.Fprintln(errOut, "musicsync: local audio unavailable: install mpv or ffmpeg to auto-play the room here.")
+			} else {
+				fmt.Fprintf(errOut, "musicsync: local audio failed to start (%v); SSH TUI continues without it.\n", lerr)
+			}
+		} else {
+			wireAudio(lp, "ffplay")
+		}
+	default:
+		// Neither mpv nor ffplay: actionable message, keep going WITHOUT
+		// local audio (the SSH TUI still shows the stream URL/QR).
+		fmt.Fprintln(errOut, "musicsync: local audio unavailable: install mpv to auto-play the room here.")
+		fmt.Fprintln(errOut, "           The SSH TUI still works and shows the stream URL/QR to play in any player.")
 	}
 
 	// --- Foreground: the interactive SSH TUI ----------------------------
