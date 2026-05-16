@@ -10,9 +10,11 @@ comfortably on a homelab box. `docker compose up` → working instance.
   only source is your own Subsonic/Navidrome library.
 - Open inbound ports on the host: **23234** (SSH TUI) and **8000** (audio
   HTTP). Optionally **4533** for the Navidrome web UI.
-- For *local* audio playback the **listener** needs `mpv` (or any player that
-  opens an MP3 URL). The server bundles its own mpv inside the image — you do
-  **not** install mpv on the host.
+- For *local* audio playback the **listener** runs the `musicsync audio`
+  companion, which needs `mpv` (preferred) or `ffmpeg`/`ffplay` on the
+  listener's machine — or just point any MP3 player at the URL/QR the TUI
+  shows. The server bundles its own mpv inside the image — you do **not**
+  install mpv on the host.
 
 ## Quick start
 
@@ -39,8 +41,9 @@ cp deploy/.env.example deploy/.env
 # account you just created in step 3, then recreate musicsyncd:
 docker compose -f deploy/docker-compose.yml up -d   # re-applies env
 
-# 5. Connect:
-ssh -p 23234 localhost
+# 5. Connect — two terminals (the TUI and local audio are DECOUPLED):
+ssh -p 23234 localhost                       # terminal 1: the TUI
+musicsync audio --room CODE localhost        # terminal 2: local audio
 ```
 
 > Without Navidrome credentials `musicsyncd` still boots — library **search**
@@ -67,7 +70,13 @@ keeps per-room FIFOs/sockets on a tmpfs at `/run/musicsync`.
 
 ## Connecting
 
-### Plain `ssh` (zero install on the listener)
+The TUI and local audio are **deliberately decoupled** into two terminals.
+`musicsync` does **not** wrap ssh: wrapping it polluted the full-screen TUI
+(advisory lines before ssh, and a background mount-poller writing to the same
+terminal mid-TUI, corrupting the alt-screen). Plain `ssh` is pristine because
+nothing else writes that terminal.
+
+### Terminal 1 — the TUI (plain `ssh`, zero install on the listener)
 
 ```sh
 ssh -p 23234 music.example.com
@@ -76,20 +85,40 @@ ssh -p 23234 music.example.com
 Any key / nickname — no account needed. Join a room by code (+ optional
 password). The **Now-Playing panel shows the stream URL and an ASCII QR code**:
 point any media player (or phone) at it to hear the audio. This is the
-universal, zero-install escape hatch.
+universal, zero-install escape hatch — no companion needed.
 
-### The `musicsync` wrapper (auto local audio)
+### Terminal 2 — local audio (`musicsync audio`)
 
-The `musicsync` binary launches the SSH TUI **and** drives a local `mpv`
-against the room's audio mount, retargeting automatically on room/track change:
+In a *second* terminal (or backgrounded), run the headless companion for the
+room you joined in the TUI:
 
 ```sh
-musicsync --room CODE host          # e.g. musicsync --room jazz music.example.com
+musicsync audio --room CODE host    # e.g. musicsync audio --room jazz music.example.com
 ```
 
-The listener machine needs `mpv` on its PATH for the wrapper's auto-playback.
-If `mpv` is missing locally, fall back to plain `ssh` + the QR/URL panel and
-any player.
+It auto-discovers the room's stream and plays it locally via `mpv` (preferred:
+gapless, IPC retarget on room/track change) or `ffplay` (fallback). It writes
+**essentially nothing to the terminal** — exactly one startup line and one exit
+line:
+
+```
+musicsync: audio companion -> logging to <path> (room CODE, host); Ctrl-C to stop
+...
+musicsync: audio companion stopped
+```
+
+All other diagnostics (engine selected, mount-discovery retries while the room
+is inactive, retargets, errors, shutdown) go to the **log file** so failures
+are visible and debuggable. Default log path:
+`<user-cache>/musicsync/audio.log` (e.g. `~/.cache/musicsync/audio.log` on
+Linux); override with `--log <path>`. The file is truncated on each start.
+
+Flags: `--room <code>` (REQUIRED), `--audio-url <url>` (override the default
+`http://<host>:8000` mount-discovery base), `--log <path>`, `--poll <dur>`.
+Stop it with Ctrl-C (SIGINT) or SIGTERM. If neither `mpv` nor
+`ffmpeg`/`ffplay` is on the listener's PATH the companion logs a clear message
+and exits non-zero (audio is the whole point of this command) — fall back to
+plain `ssh` + the QR/URL panel and any player.
 
 ## The mpv requirement (read this)
 
@@ -98,8 +127,9 @@ any player.
   no mpv, the server still boots and the social loop works, but audio never
   starts and you'll see a `WARN ... mpv unavailable` log per room — install mpv
   or use the container.)
-- **Listener side:** the `musicsync` wrapper needs local mpv; plain `ssh` does
-  not (use the URL/QR with any player).
+- **Listener side:** the `musicsync audio` companion needs local `mpv`
+  (preferred) or `ffmpeg`/`ffplay`; plain `ssh` (the TUI) does not — use the
+  URL/QR with any player. The companion never launches ssh.
 
 ## Ports, caps & environment reference
 
@@ -153,6 +183,8 @@ orphan processes, goroutines or FDs.
 | Symptom | Cause / fix |
 |---|---|
 | Joined a room but **no audio** + log `WARN ... mpv unavailable` | You're running `musicsyncd` outside the bundled image on an mpv-less host. Use the Docker image (mpv is bundled) or install mpv. |
+| `musicsync audio` exits immediately, non-zero | Neither `mpv` nor `ffmpeg`/`ffplay` on the **listener's** PATH (the companion logs `no local audio engine`). Install one, or use plain `ssh` + the URL/QR with any player. |
+| `musicsync audio` runs but **silent**; log shows repeated `mount discovery error`/inactive | The room isn't streaming yet (host hasn't started a track) or `--audio-url`/host is wrong/unreachable. The companion keeps retrying; check the log file it named on startup. |
 | Log `WARN ... mpv IPC dial failed; room up without control channel` | mpv started but its IPC socket wasn't reachable — audio (silence) streams but host controls won't reach mpv until the next room start. Check `/run/musicsync` perms and that mpv is the bundled one. |
 | Listener gets **HTTP 503 "listener capacity"** | The room hit `MAX_LISTENERS_PER_ROOM`. Raise the cap or wait for a slot (a disconnect frees one). |
 | SSH shows *"server is at capacity"* and disconnects | `MAX_SSH_SESSIONS` reached. Raise it or wait. |

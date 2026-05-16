@@ -14,8 +14,9 @@ planes:
 
 - **Control / social plane** — SSH (Wish) + a per-session Bubble Tea TUI.
 - **Audio plane** — a server-side per-room decode/encode pipeline fanned out
-  over plain HTTP MP3; each listener plays that stream locally (`mpv`, the
-  `musicsync` wrapper, or any media player / the QR-code escape hatch).
+  over plain HTTP MP3; each listener plays that stream locally via the
+  decoupled `musicsync audio` companion (a separate process/terminal — it
+  does NOT wrap ssh), or any media player / the QR-code escape hatch.
 
 Phase-1 sync is **structurally correct**: there is exactly **one decoder per
 room**, so every listener decodes the same byte stream. Only network buffering
@@ -46,7 +47,7 @@ Phase 1.**
                      └──────────────────────────────────────────────────────────┬─────┘
                                                                                  │ MP3
  listener's machine: `mpv http://music.host:8000/room/<code>.mp3`  ◄─────────────┘
- (auto-launched by the `musicsync` wrapper, or shown as URL + ASCII QR in the TUI)
+ (played by the decoupled `musicsync audio` companion, or shown as URL + ASCII QR in the TUI)
 ```
 
 Supporting packages (M6):
