@@ -53,6 +53,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // PCM format constants for the FIFO / ffmpeg input (s16le, 48kHz, stereo).
@@ -69,6 +71,14 @@ const (
 // DefaultSilenceThreshold is how long PCM may be absent before silence is
 // injected to keep the encoder timeline continuous.
 const DefaultSilenceThreshold = 200 * time.Millisecond
+
+// DefaultFIFOPipeBytes is the kernel pipe-buffer size for the PCM FIFO. This
+// raw-PCM buffer sits directly between mpv and ffmpeg, so it adds in full to
+// play/pause response latency. The OS default (~64KiB) holds ~340ms of
+// s16le/48k/stereo; 16KiB (~85ms) still gives ffmpeg's -re-paced reads enough
+// cushion to not starve while cutting ~0.25s of pause lag. Clamped to the
+// kernel limits; a failed resize is non-fatal (the OS default stands).
+const DefaultFIFOPipeBytes = 16 * 1024
 
 // ErrFFmpegNotFound is returned by Start if the ffmpeg binary is not on PATH.
 var ErrFFmpegNotFound = errors.New("encoder: ffmpeg not found on PATH")
@@ -129,6 +139,10 @@ type Config struct {
 
 	// SilenceThreshold overrides DefaultSilenceThreshold.
 	SilenceThreshold time.Duration
+	// FIFOPipeBytes overrides DefaultFIFOPipeBytes (the FIFO kernel pipe
+	// buffer). Smaller = lower play/pause latency, less jitter cushion. 0
+	// uses the default; values below the page size are clamped up.
+	FIFOPipeBytes int
 	// now overrides the clock (for deterministic tests). Defaults to
 	// time.Now.
 	now func() time.Time
@@ -148,6 +162,11 @@ type Encoder struct {
 	fifoPath string
 	now      func() time.Time
 	thresh   time.Duration
+
+	// pipeBytes is the effective FIFO kernel pipe-buffer size after Start
+	// (best-effort F_SETPIPE_SZ result, or the OS default if unchanged).
+	// Written once in Start before goroutines; read-only thereafter.
+	pipeBytes int
 
 	mu       sync.Mutex
 	started  bool
@@ -200,6 +219,28 @@ func New(cfg Config) (*Encoder, error) {
 // FIFOPath is the named-pipe path PCM is written into. It is also the path
 // passed to mpv's --ao-pcm-file by the controller.
 func (e *Encoder) FIFOPath() string { return e.fifoPath }
+
+// setPipeSize best-effort resizes f's kernel pipe buffer to want bytes and
+// returns the effective size (0 on failure). It uses SyscallConn().Control
+// rather than f.Fd() so the *os.File keeps its runtime-poller integration
+// (non-blocking semantics) — essential so Close() can still interrupt a
+// blocked Write. F_SETPIPE_SZ on any fd resizes the shared pipe object that
+// ffmpeg's read end also sees.
+func setPipeSize(f *os.File, want int) int {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	var effective int
+	_ = rc.Control(func(fd uintptr) {
+		if g, e := unix.FcntlInt(fd, unix.F_SETPIPE_SZ, want); e == nil {
+			effective = g
+		} else if sz, e2 := unix.FcntlInt(fd, unix.F_GETPIPE_SZ, 0); e2 == nil {
+			effective = sz // resize failed; report the unchanged OS default
+		}
+	})
+	return effective
+}
 
 // makeFIFO creates the named pipe, removing any stale file first.
 func (e *Encoder) makeFIFO() error {
@@ -269,6 +310,27 @@ func (e *Encoder) Start(ctx context.Context) error {
 		_, _ = cmd.Process.Wait()
 		_ = os.Remove(e.fifoPath)
 		return fmt.Errorf("encoder: open fifo writer: %w", err)
+	}
+
+	// Shrink the FIFO kernel pipe buffer: this raw-PCM buffer sits between
+	// mpv and ffmpeg and adds in full to play/pause response latency.
+	// Best-effort and clamped; on any failure the OS default stands (never
+	// fatal). F_SETPIPE_SZ on this fd resizes the shared pipe object that
+	// ffmpeg also reads.
+	want := e.cfg.FIFOPipeBytes
+	if want <= 0 {
+		want = DefaultFIFOPipeBytes
+	}
+	if pg := os.Getpagesize(); want < pg {
+		want = pg
+	}
+	// NOTE: must NOT use fifoW.Fd() — that disables the *os.File's runtime
+	// poller integration (puts it in blocking mode), which would stop
+	// Close() from interrupting a blocked Write and deadlock teardown.
+	// SyscallConn().Control hands us the fd for fcntl while preserving
+	// non-blocking/poller semantics.
+	if n := setPipeSize(fifoW, want); n > 0 {
+		e.pipeBytes = n
 	}
 
 	e.cmd = cmd

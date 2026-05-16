@@ -297,7 +297,10 @@ func (c *Controller) StartRoom(roomID string) (string, error) {
 		return "", fmt.Errorf("audio: start encoder: %w", err)
 	}
 
-	bc := broadcast.New(broadcast.WithPrebuffer(8))
+	// Small prebuffer: replayed chunks make a new listener start ~N chunks
+	// behind the live edge for the whole session (standing pause latency).
+	// 2 still primes the player enough to start without an immediate underrun.
+	bc := broadcast.New(broadcast.WithPrebuffer(2))
 	go func() { _ = bc.Pump(enc.Stdout()) }()
 
 	ipcSock := c.cfg.RuntimeDir + "/" + roomID + ".sock"
@@ -551,6 +554,10 @@ func (realMPVLauncher) Launch(ctx context.Context, roomID, ipcSocket, fifoPath s
 		"--audio-samplerate=48000",
 		"--audio-format=s16",
 		"--audio-channels=stereo",
+		// Small AO buffer: it adds in full to play/pause latency. (Input
+		// network jitter is absorbed by the demuxer --cache-secs below, NOT
+		// this output buffer, so shrinking it is safe for choppiness.)
+		"--audio-buffer=0.1",
 		"--cache=yes",
 		"--cache-secs=30",
 	)
