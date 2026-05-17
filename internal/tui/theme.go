@@ -31,6 +31,9 @@ type theme struct {
 
 	mount lipgloss.Style
 	qr    lipgloss.Style
+	// tier tags the Listen panel's zero-install "radio" path: informational,
+	// not an error — faint accent so it reads as a known tradeoff, not a bug.
+	tier lipgloss.Style
 
 	toastInfo  lipgloss.Style
 	toastError lipgloss.Style
@@ -115,7 +118,8 @@ func newTheme() theme {
 		mount: lipgloss.NewStyle().
 			Bold(true).
 			Foreground(accent),
-		qr: lipgloss.NewStyle().Foreground(text),
+		qr:   lipgloss.NewStyle().Foreground(text),
+		tier: lipgloss.NewStyle().Faint(true).Foreground(accent),
 
 		toastInfo: lipgloss.NewStyle().
 			Bold(true).

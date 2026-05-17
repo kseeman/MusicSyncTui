@@ -7,5 +7,6 @@
 # Build artifacts
 /musicsyncd
 /musicsync
+/bin/
 *.test
 *.out

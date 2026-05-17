@@ -136,7 +136,7 @@ func (m Model) viewRoom() string {
 
 	left := lipgloss.JoinVertical(lipgloss.Left,
 		m.panelNowPlaying(colW),
-		m.panelMount(colW),
+		m.panelMount(colW, h),
 		m.panelQueue(colW),
 	)
 	right := lipgloss.JoinVertical(lipgloss.Left,
@@ -241,41 +241,181 @@ func (m Model) panelNowPlaying(w int) string {
 	return m.boxed("Now Playing", body, w)
 }
 
-func (m Model) panelMount(w int) string {
-	t := m.theme
-	if m.mountURL == "" {
-		return m.boxed("Listen", t.subtitle.Render("audio mount not ready\n(host has not started a track,\nor mpv is unavailable)"), w)
+// radioTierLabel / syncedTierLabel are the in-panel labels that frame the two
+// listening tiers shown inline in the Listen panel: the zero-install "radio"
+// URL/QR (works in any browser, trails the host's pause/skip by a few seconds
+// — the browser media-element buffer we cannot control, a known tradeoff not a
+// bug) and the install-once "synced" companion command (tight, responsive to
+// host controls). Both are short, but the Listen panel inner width is only
+// ~w/2-4 columns so the labelled lines WRAP at narrow widths; the QR show/hide
+// guard therefore measures the body's ACTUAL rendered height at the live panel
+// width rather than assuming a row count — see listenBody / qrFits.
+const (
+	radioTierLabel  = "radio · any browser · ~secs behind:"
+	syncedTierLabel = "synced · responsive (install once):"
+)
+
+// panelInnerWidth is the single source of truth for the content width inside
+// a left-column panel rendered at column width colW. boxed() renders the
+// panel body via t.panel.Width(colW-2) and the rounded border consumes one
+// more cell per side, so the wrappable inner content is colW-4. panelMount
+// and qrFits BOTH derive the tag-wrap width from here so they
+// cannot diverge (the BLOCKER: a hardcoded "tag is 1 row" assumption made
+// the height guard reserve too few rows whenever the tag wrapped). Clamped
+// to >=1 so a hostile/zero terminal size can never feed lipgloss a negative
+// width.
+func panelInnerWidth(colW int) int {
+	pw := colW - 4
+	if pw < 1 {
+		pw = 1
 	}
-	body := t.mount.Render(m.mountURL) + "\n\n" + t.subtitle.Render("open this URL in any audio player")
-	if qr, ok := asciiQR(m.mountURL); ok && m.qrFitsHeightBudget(qr) {
-		// Show the QR only when it fits the panel's height budget; otherwise
-		// the URL alone is the (still-functional, never load-bearing) escape
-		// hatch. Without this guard a ~20-row QR overflows the left column on
-		// ordinary-height terminals.
-		body = t.mount.Render(m.mountURL) + "\n" + t.qr.Render(qr)
+	return pw
+}
+
+// listenBody is the SINGLE construction of the Listen panel's content, shared
+// verbatim by BOTH panelMount (what is drawn) and qrFits (what is measured).
+// Routing both call sites through one expression is the structural guarantee
+// the two can never diverge — the regression class (a hardcoded per-line/row
+// assumption making the height guard reserve too few rows once a line wrapped)
+// is impossible by construction because the height guard measures THIS exact
+// string. It renders the two listening tiers inline — radio (the mount URL/QR,
+// zero install) and synced (the copy-pasteable companion command) — each on
+// its own labelled, width-constrained block so the wrap is deterministic and
+// identical between measurement and render. qr == "" builds the no-QR body
+// (URL + command, always visible); a non-empty qr appends the QR art.
+func (m Model) listenBody(pw int, qr string) string {
+	t := m.theme
+	parts := []string{
+		t.tier.Width(pw).Render(radioTierLabel),
+		t.mount.Width(pw).Render(m.mountURL),
+		t.tier.Width(pw).Render(syncedTierLabel),
+		t.mount.Width(pw).Render(companionCmd(m.mountURL)),
+	}
+	if qr != "" {
+		parts = append(parts, t.qr.Render(qr))
+	}
+	return strings.Join(parts, "\n")
+}
+
+// qrDisplayCols is the maximum display width across the QR's lines — the
+// horizontal space the QR art needs inside the panel. Used by the
+// horizontal-fit guard so a QR wider than the panel inner width is never
+// shown (lipgloss would otherwise re-wrap it into unscannable garbage and
+// push the column wider than the terminal).
+func qrDisplayCols(qr string) int {
+	max := 0
+	for _, ln := range strings.Split(qr, "\n") {
+		if w := lipgloss.Width(ln); w > max {
+			max = w
+		}
+	}
+	return max
+}
+
+func (m Model) panelMount(w, termH int) string {
+	if m.mountURL == "" {
+		return m.boxed("Listen", m.theme.subtitle.Render("audio mount not ready\n(host has not started a track,\nor mpv is unavailable)"), w)
+	}
+	pw := panelInnerWidth(w)
+	body := m.listenBody(pw, "") // URL + synced command, always visible
+	if qr, ok := asciiQR(m.mountURL); ok && m.qrFits(qr, w, termH) {
+		// Show the QR only when it fits BOTH the panel's height budget and
+		// its inner width. Otherwise the URL+command alone are the (still-
+		// functional, never load-bearing) escape hatch. Without these guards a
+		// ~18-row, 33-col QR overflows the left column / pushes it past the
+		// terminal edge on ordinary terminals (the reviewer-reproduced scroll
+		// bug). Built via the SAME listenBody as the height guard measures.
+		body = m.listenBody(pw, qr)
 	}
 	return m.boxed("Listen", body, w)
 }
 
-// qrFitsHeightBudget reports whether the rendered QR (qr) is short enough to
-// add to the Listen panel without the left column (NowPlaying + Listen +
-// Queue) plus header/footer overflowing the current terminal height.
+// companionCmd derives the copy-pasteable synced-tier command from a mount URL
+// shaped like "http://<host>:8000/room/<code>.mp3" (what musicsyncd serves).
+// Parsing is best-effort and never load-bearing: on any unexpected shape it
+// falls back to the literal placeholder form so the help screen always shows a
+// usable command and never panics (the URL/QR escape hatch still works).
+func companionCmd(mountURL string) string {
+	host, code := "<host>", "<code>"
+	s := mountURL
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	slash := strings.IndexByte(s, '/')
+	if slash > 0 {
+		hostport := s[:slash]
+		if c := strings.IndexByte(hostport, ':'); c > 0 {
+			hostport = hostport[:c]
+		}
+		if hostport != "" {
+			host = hostport
+		}
+		rest := s[slash+1:]
+		if r, ok := strings.CutPrefix(rest, "room/"); ok {
+			r = strings.TrimSuffix(r, ".mp3")
+			if r != "" {
+				code = r
+			}
+		}
+	}
+	return "musicsync audio --room " + code + " " + host
+}
+
+// qrFits reports whether the QR can be shown without the room layout
+// overflowing the terminal. It is the single show/hide decision for the QR
+// and enforces TWO independent guards, both required:
 //
-// The left column shares the screen with the header (1 row), footer (~1 row),
-// the NowPlaying panel (~7 rows incl. its border) and the Queue panel (a
-// 3-row minimum incl. its border). The Listen panel itself adds a title row,
-// the URL row and its own 2-row border. Everything below is what remains for
-// the QR art; we require the QR to fit strictly inside it. The check is purely
-// arithmetic on m.height (set from WindowSizeMsg) so it is deterministic and
-// cannot panic at any size — a zero/garbage height simply hides the QR.
-func (m Model) qrFitsHeightBudget(qr string) bool {
-	h := m.height
-	if h <= 0 {
+//   - Vertical: the left column is NowPlaying + Listen + Queue stacked. Its
+//     height depends on how each panel's content wraps at the live width
+//     (track titles, listener chips and — the BLOCKER — the Listen body's
+//     labelled URL/command lines all wrap at narrow widths), so we MEASURE
+//     the actual rendered heights of the sibling panels and the Listen panel
+//     built from the SAME listenBody panelMount draws, rather than trusting a
+//     hardcoded per-line/row constant. We require
+//     leftColRows + header + footer <= termH where leftColRows already
+//     accounts for the QR.
+//   - Horizontal: the QR's widest line must fit the panel inner width pw, or
+//     lipgloss re-wraps the QR (unscannable) and the column is pushed past
+//     the terminal's right edge.
+//
+// Purely deterministic measurement on the model + the passed terminal size;
+// a zero/garbage height or width simply hides the QR (never panics).
+func (m Model) qrFits(qr string, colW, termH int) bool {
+	if termH <= 0 || colW <= 0 {
 		return false
 	}
-	qrRows := strings.Count(qr, "\n") + 1
-	const chrome = 1 + 1 + 7 + 3 + 4 // header+footer+NowPlaying+Queue+Listen frame
-	return qrRows+chrome <= h
+	pw := panelInnerWidth(colW)
+
+	// Horizontal guard: QR art must fit the panel inner width.
+	if qrDisplayCols(qr) > pw {
+		return false
+	}
+
+	// Vertical guard. Measure the siblings and the Listen frame as actually
+	// rendered so wrapping at any width is accounted for exactly.
+	header := lipgloss.Height(m.header(m.viewW()))
+	footer := lipgloss.Height(m.footer(m.viewW()))
+	npRows := lipgloss.Height(m.panelNowPlaying(colW))
+	queueRows := lipgloss.Height(m.panelQueue(colW))
+
+	// Listen panel WITH the QR, built via the SAME listenBody panelMount draws
+	// (labelled radio URL + synced command, each width-wrapped, then the QR)
+	// inside the 2-row rounded border — so the measured height is exactly the
+	// drawn height and the two can never diverge.
+	listenRows := lipgloss.Height(m.boxed("Listen", m.listenBody(pw, qr), colW))
+
+	leftColRows := npRows + listenRows + queueRows
+	return leftColRows+header+footer <= termH
+}
+
+// viewW is the effective terminal width View() lays out at (mirrors viewRoom's
+// w<=0 -> 80 fallback) so header/footer height measurement in qrFits matches
+// what View actually renders.
+func (m Model) viewW() int {
+	if m.width <= 0 {
+		return 80
+	}
+	return m.width
 }
 
 func (m Model) panelQueue(w int) string {
@@ -388,6 +528,17 @@ func (m Model) viewHelp() string {
 		"",
 		row("?", "toggle this help"),
 		row("q / ctrl+c", "quit (leaves the room)"),
+		"",
+		t.panelTitle.Render("Hearing the audio — two tiers"),
+		t.tier.Render("radio (zero install)") + t.help.Render("  the Listen URL/QR — open in any"),
+		t.help.Render("  browser or player. Works everywhere; runs ~a few seconds"),
+		t.help.Render("  behind the host's pause/skip (browser buffer, not a bug)."),
+		t.tier.Render("synced (install once)") + t.help.Render("  the companion command shown"),
+		t.help.Render("  in the Listen panel — tight, responsive to host controls."),
+		t.help.Render("  Install once with ") + t.helpKey.Render("make install") + t.help.Render(", then run it:"),
+		"  " + t.mount.Render(companionCmd(m.mountURL)),
+		t.subtitle.Render("  (the Listen panel shows BOTH the radio URL and this synced"),
+		t.subtitle.Render("  command inline, clearly labelled — copy whichever you want.)"),
 		"",
 		t.subtitle.Render("Non-host playback keys are disabled and show a notice."),
 		t.subtitle.Render("press any key to close"),
