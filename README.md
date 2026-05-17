@@ -24,8 +24,11 @@ SSH carries **visuals, not audio**, so MusicSyncTui splits the problem:
   decoder per room means sync is **structurally correct** — no clock-sync
   needed in Phase 1.
 
-Music comes only from your **own Navidrome/Subsonic library** (zero legal
-risk). Rooms are in-memory; empty rooms are GC'd after a grace period.
+MusicSyncTui ships with **no music**. It plays only from a library you supply
+(your own Navidrome/Subsonic server) — like pointing Jellyfin or Plex at your
+own media. **You are responsible for the content you stream and who you share
+it with** — see *[Content & licensing](#content--licensing)*. Rooms are
+in-memory; empty rooms are GC'd after a grace period.
 
 ## Quick start
 
@@ -98,6 +101,26 @@ Zero third-party dependencies in `internal/core` (stdlib-only, enforced by
 tests). Structured logging uses the standard library's `log/slog` — no new
 dependencies were added for M6.
 
+## Content & licensing
+
+MusicSyncTui is a **neutral self-hosting tool** — like Jellyfin or Plex, it
+ships with no media and is designed for a host to listen along with **family
+and close friends** from a library they own. It is **not** a public streaming
+service and must not be operated as one.
+
+Owning a copy of a track is a *personal-use* right; transmitting it to other
+listeners can additionally implicate the rights holder's reproduction and
+public-performance / communication-to-the-public rights — that is what makes
+it different from simply playing a CD at a house party. **The operator is
+solely responsible** for having the rights to the content they stream and for
+keeping sessions private and appropriately scoped. When in doubt, use
+license-clear content (public domain, Creative Commons, royalty-free). This is
+not legal advice — see
+**[docs/self-hosting.md](docs/self-hosting.md#content--licensing)** for the
+full discussion.
+
 ## License
 
-See the `LICENSE` file in the repository root (to be added).
+[GNU AGPL-3.0](LICENSE). Free, open-source software: anyone may self-host it,
+and anyone who runs a **modified** version as a network service must make their
+modified source available under the same license.

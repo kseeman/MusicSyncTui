@@ -6,15 +6,53 @@ comfortably on a homelab box. `docker compose up` → working instance.
 ## Prerequisites
 
 - **Docker** + the Docker Compose plugin (`docker compose version`).
-- A folder of **music you own** (MP3/FLAC/…); zero legal risk by design — the
-  only source is your own Subsonic/Navidrome library.
+- A folder of **music you supply** (MP3/FLAC/…) for your own Navidrome/Subsonic
+  library — MusicSyncTui ships with no media. You are responsible for the
+  rights to what you stream; see **[Content & licensing](#content--licensing)**.
 - Open inbound ports on the host: **23234** (SSH TUI) and **8000** (audio
   HTTP). Optionally **4533** for the Navidrome web UI.
-- For *local* audio playback the **listener** runs the `musicsync audio`
-  companion, which needs `mpv` (preferred) or `ffmpeg`/`ffplay` on the
-  listener's machine — or just point any MP3 player at the URL/QR the TUI
-  shows. The server bundles its own mpv inside the image — you do **not**
-  install mpv on the host.
+- Listeners hear audio in one of **two tiers** (see *Connecting* below):
+  **radio** (the URL/QR the TUI shows — any browser/player, zero install,
+  runs ~a few seconds behind the host's pause/skip) or **synced** (the
+  `musicsync audio` companion — installed once, tight and responsive to host
+  controls; needs `mpv` (preferred) or `ffmpeg`/`ffplay` on the listener's
+  machine). The TUI's Listen panel shows **both** inline — the radio URL/QR
+  and the ready-to-copy `musicsync audio` command — each clearly labelled. The
+  server bundles its own mpv inside the image — you do **not** install mpv on
+  the host.
+
+## Content & licensing
+
+MusicSyncTui is a **neutral self-hosting tool**, in the same spirit as Jellyfin
+or Plex: it ships with no media and is designed for a host to listen along with
+**family and close friends** from a library they own. It is **not** a public
+streaming service and must not be operated as one.
+
+This is not legal advice, but the shape of the issue is well established:
+
+- **Owning a copy is a personal-use right.** It does not by itself grant the
+  right to transmit that music to other people.
+- **Streaming to a room can implicate more than one exclusive right.** The
+  pipeline re-encodes audio (a reproduction) and transmits a performance to
+  listeners. Transmitting to people beyond a normal circle of family and close
+  social acquaintances can be a *public* performance / "communication to the
+  public" even though each listener is in a private place — this is the key
+  way it differs from simply playing a CD at a house party (no transmission).
+- **Risk scales with how it's run.** A small, private, access-controlled,
+  ephemeral session for real-life friends is far lower practical risk than an
+  open, advertised, always-on instance that strangers can join — which starts
+  to look like an unlicensed streaming service.
+
+**You, the operator, are solely responsible** for having the rights to the
+content you stream and for keeping sessions private and appropriately scoped.
+To stay unambiguously clear, use **license-clear content**: public-domain
+recordings, Creative Commons, or royalty-free libraries (e.g. Free Music
+Archive, Jamendo where the license permits, ccMixter). With license-clear
+content, shared listening is fully legitimate.
+
+The **software** is a general-purpose tool with substantial non-infringing
+uses; responsibility for content and operation rests with the operator — the
+same posture as every comparable self-hosted media project.
 
 ## Quick start
 
@@ -41,9 +79,11 @@ cp deploy/.env.example deploy/.env
 # account you just created in step 3, then recreate musicsyncd:
 docker compose -f deploy/docker-compose.yml up -d   # re-applies env
 
-# 5. Connect — two terminals (the TUI and local audio are DECOUPLED):
-ssh -p 23234 localhost                       # terminal 1: the TUI
-musicsync audio --room CODE localhost        # terminal 2: local audio
+# 5. Connect. Radio tier: just ssh and open the URL/QR the TUI shows.
+#    Synced tier: install the companion once, then run it (2nd terminal):
+ssh -p 23234 localhost                       # terminal 1: the TUI (radio tier)
+make install                                 # one-line companion install
+musicsync audio --room CODE localhost        # terminal 2: synced tier
 ```
 
 > Without Navidrome credentials `musicsyncd` still boots — library **search**
@@ -76,6 +116,19 @@ The TUI and local audio are **deliberately decoupled** into two terminals.
 terminal mid-TUI, corrupting the alt-screen). Plain `ssh` is pristine because
 nothing else writes that terminal.
 
+Listeners hear the audio in one of **two tiers**. The TUI's Listen panel
+shows **both inline, clearly labelled** (so does the in-app help screen, `?`):
+
+- **Radio (zero install)** — the **URL + ASCII QR** in the TUI's Listen
+  panel. Open it in any browser or media player; works everywhere with no
+  install. It runs **~a few seconds behind the host's pause/skip**: that lag
+  lives inside the browser's media-element buffer (the server stream is
+  already real-time-paced), so it is a known tradeoff, not a bug.
+- **Synced (install once)** — the `musicsync audio` companion. The Listen
+  panel prints the exact command (room code + host already filled in) ready
+  to copy. It plays through a low-cache local engine we control, so it stays
+  tight and responsive to host controls. Install it once (below).
+
 ### Terminal 1 — the TUI (plain `ssh`, zero install on the listener)
 
 ```sh
@@ -83,11 +136,21 @@ ssh -p 23234 music.example.com
 ```
 
 Any key / nickname — no account needed. Join a room by code (+ optional
-password). The **Now-Playing panel shows the stream URL and an ASCII QR code**:
-point any media player (or phone) at it to hear the audio. This is the
-universal, zero-install escape hatch — no companion needed.
+password). The **Listen panel shows both tiers inline**: the stream URL +
+ASCII QR (the **radio tier** — point any media player or phone at it; the
+universal, zero-install escape hatch, a few seconds behind host controls) and,
+right below it, the exact **synced-tier** `musicsync audio` command for this
+room — copy whichever you want.
 
-### Terminal 2 — local audio (`musicsync audio`)
+### Terminal 2 — local audio, the synced tier (`musicsync audio`)
+
+Install the companion once (one line, from the repo root). `make install`
+builds `cmd/musicsync` and drops it on your PATH (resolving the target dir as
+`GOBIN` → `go env GOBIN` → `~/.local/bin`; it prints exactly where it landed):
+
+```sh
+make install     # -> e.g. ~/.local/bin/musicsync; then it is on your PATH
+```
 
 In a *second* terminal (or backgrounded), run the headless companion for the
 room you joined in the TUI:
@@ -127,9 +190,10 @@ plain `ssh` + the QR/URL panel and any player.
   no mpv, the server still boots and the social loop works, but audio never
   starts and you'll see a `WARN ... mpv unavailable` log per room — install mpv
   or use the container.)
-- **Listener side:** the `musicsync audio` companion needs local `mpv`
-  (preferred) or `ffmpeg`/`ffplay`; plain `ssh` (the TUI) does not — use the
-  URL/QR with any player. The companion never launches ssh.
+- **Listener side:** only the **synced tier** needs a local engine — the
+  `musicsync audio` companion uses `mpv` (preferred) or `ffmpeg`/`ffplay`.
+  The **radio tier** (plain `ssh` + the URL/QR in any player) needs nothing.
+  The companion never launches ssh; install it once with `make install`.
 
 ## Ports, caps & environment reference
 

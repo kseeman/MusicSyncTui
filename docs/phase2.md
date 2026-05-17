@@ -61,10 +61,14 @@ Only relevant once audio decodes on each client (item 2) — Phase 1 needs none
 
 ## Explicitly excluded (not just deferred)
 
-- **YouTube (yt-dlp) / Spotify (librespot)** as sources for a multi-user
-  service — high DMCA/ToS risk. Navidrome/Subsonic over an owned library is the
-  only sanctioned source. A clearly-flagged *personal* yt-dlp plugin is a
-  far-future "later" item, not Phase 2.
+- **YouTube (yt-dlp) / Spotify (librespot)** as sources — these add a
+  ToS-circumvention / DMCA-anticircumvention layer *on top of* the
+  content-rights responsibility that already applies to **any** source, so
+  they are excluded. A self-supplied Navidrome/Subsonic library remains the
+  only sanctioned source, with the operator responsible for content rights
+  (see [self-hosting.md](self-hosting.md#content--licensing) — owning a copy
+  is not by itself a right to transmit it to others). A clearly-flagged
+  *personal* yt-dlp plugin is a far-future "later" item, not Phase 2.
 
 ## Later / roadmap (post-Phase-2)
 
