@@ -1,0 +1,12 @@
+# Local compose secrets (never commit). The tracked template is .env.example.
+/deploy/.env
+
+# Local music library bind-mount target (your owned files; not part of the repo).
+/music/
+
+# Build artifacts
+/musicsyncd
+/musicsync
+/bin/
+*.test
+*.out
